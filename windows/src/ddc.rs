@@ -12,6 +12,10 @@
 //! * The API returns the decoded maximum/current pair instead of the frame, so a stale reply cannot be recognised by
 //!   its header. A reply identical to the one the previous request got for the same code in the other register is
 //!   treated as stale and retried.
+//!
+//! One more thing to know: `GetPhysicalMonitorsFromHMONITOR` may return `0` as a working handle (seen on an AMD
+//! RX 7900 GRE over DisplayPort). Zero must therefore not be treated as failure; whether a handle works is decided
+//! by the MCCS handshake below.
 
 use std::{
     ffi::c_void,
@@ -223,7 +227,9 @@ fn read_edid(device_id: &str) -> Option<(String, String)> {
 pub struct MsiDdc {
     /// Handles returned by `dxva2`; destroyed together with the connection.
     physical: Vec<PhysicalMonitor>,
-    monitor: HANDLE,
+    /// Handle used for the VCP calls; `None` means "must be re-opened". The handle value itself may be zero,
+    /// which is valid on some drivers, so it is wrapped in an `Option`.
+    monitor: Option<HANDLE>,
     target_name: String,
     target_connector: String,
     target_device_id: Option<String>,
@@ -301,12 +307,6 @@ impl MsiDdc {
             }
         }
         let handle = physical[0].handle;
-        if handle.is_null() {
-            unsafe {
-                DestroyPhysicalMonitors(count, physical.as_ptr());
-            }
-            return Err(io::Error::other(format!("{}: DDC/CI handle is null", monitor.connector)));
-        }
         log!(
             "[DDC] {} ready: {} ({})",
             monitor.connector,
@@ -315,7 +315,7 @@ impl MsiDdc {
         );
         Ok(Self {
             physical,
-            monitor: handle,
+            monitor: Some(handle),
             target_name: monitor.name.clone(),
             target_connector: monitor.connector.clone(),
             target_device_id: monitor.device_id.clone(),
@@ -334,7 +334,7 @@ impl MsiDdc {
             }
             self.physical.clear();
         }
-        self.monitor = ptr::null_mut();
+        self.monitor = None;
 
         for attempt in 0..24 {
             if attempt > 0 {
@@ -360,12 +360,6 @@ impl MsiDdc {
                 continue;
             }
             let handle = physical[0].handle;
-            if handle.is_null() {
-                unsafe {
-                    DestroyPhysicalMonitors(count, physical.as_ptr());
-                }
-                continue;
-            }
             log!(
                 "[DDC] Reconnected {} on {} (attempt {})",
                 found.name,
@@ -377,7 +371,7 @@ impl MsiDdc {
                 self.target_device_id = found.device_id.clone();
             }
             self.physical = physical;
-            self.monitor = handle;
+            self.monitor = Some(handle);
             self.last_reply = None;
             self.needs_settle = true;
             self.last_request = Some(Instant::now());
@@ -403,16 +397,18 @@ impl Link for MsiDdc {
     }
 
     fn write_frame(&mut self, code: u8, value: u16) -> Result<(), FrameError> {
-        if self.monitor.is_null() && !self.reconnect() {
+        if self.monitor.is_none() && !self.reconnect() {
             return Err(FrameError::Io(io::Error::other(describe(MONITOR_NO_LONGER_EXISTS))));
         }
         self.pace();
-        let ok = unsafe { SetVCPFeature(self.monitor, code, value as u32) };
+        let handle = self.monitor.unwrap_or(ptr::null_mut());
+        let ok = unsafe { SetVCPFeature(handle, code, value as u32) };
         if ok == 0 {
             let error = unsafe { GetLastError() };
             if error == MONITOR_NO_LONGER_EXISTS && self.reconnect() {
                 self.pace();
-                let retry_ok = unsafe { SetVCPFeature(self.monitor, code, value as u32) };
+                let handle = self.monitor.unwrap_or(ptr::null_mut());
+                let retry_ok = unsafe { SetVCPFeature(handle, code, value as u32) };
                 if retry_ok != 0 {
                     return Ok(());
                 }
@@ -424,22 +420,24 @@ impl Link for MsiDdc {
     }
 
     fn read_frame(&mut self, code: u8, vendor: bool) -> Result<VcpReply, FrameError> {
-        if self.monitor.is_null() && !self.reconnect() {
+        if self.monitor.is_none() && !self.reconnect() {
             return Err(FrameError::Io(io::Error::other(describe(MONITOR_NO_LONGER_EXISTS))));
         }
         self.pace();
         let mut kind = 0u32;
         let mut current = 0u32;
         let mut maximum = 0u32;
+        let handle = self.monitor.unwrap_or(ptr::null_mut());
         let mut ok =
-            unsafe { GetVCPFeatureAndVCPFeatureReply(self.monitor, code, &mut kind, &mut current, &mut maximum) };
+            unsafe { GetVCPFeatureAndVCPFeatureReply(handle, code, &mut kind, &mut current, &mut maximum) };
         let last_reply = self.last_reply;
         if ok == 0 {
             let mut error = unsafe { GetLastError() };
             if error == MONITOR_NO_LONGER_EXISTS && self.reconnect() {
                 self.pace();
+                let handle = self.monitor.unwrap_or(ptr::null_mut());
                 ok = unsafe {
-                    GetVCPFeatureAndVCPFeatureReply(self.monitor, code, &mut kind, &mut current, &mut maximum)
+                    GetVCPFeatureAndVCPFeatureReply(handle, code, &mut kind, &mut current, &mut maximum)
                 };
                 if ok == 0 {
                     error = unsafe { GetLastError() };

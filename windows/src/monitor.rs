@@ -283,6 +283,14 @@ pub fn route(key: u8) -> Route {
     if key == VCP_OUTPUT_RANGE {
         return Route { code: VCP_INPUT_SOURCE, access: Access::Vendor, verify: true };
     }
+    // The plain MCCS mirrors use the same value range as the manufacturer registers. Using them keeps
+    // volume and Low Blue Light readable, writable and profile-able on firmware that rejects GET 99.
+    if key == VCP_VOLUME {
+        return Route { code: 0x62, access: Access::Plain, verify: true };
+    }
+    if key == VCP_LOW_BLUE {
+        return Route { code: 0xE1, access: Access::Plain, verify: true };
+    }
     let access = if RESET_CODES.contains(&key) || PLAIN_CODES.contains(&key) {
         Access::Plain
     } else if key <= 0x1E {
@@ -1928,6 +1936,22 @@ mod tests {
     #[test]
     fn input_select_values_match_hardware() {
         assert_eq!(values::INPUT_SELECT, [0, 1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn volume_and_low_blue_light_use_plain_mirrors() {
+        let volume = route(VCP_VOLUME);
+        assert_eq!(volume.code, 0x62);
+        assert_eq!(volume.access, Access::Plain);
+        assert!(volume.verify);
+
+        let low_blue = route(VCP_LOW_BLUE);
+        assert_eq!(low_blue.code, 0xE1);
+        assert_eq!(low_blue.access, Access::Plain);
+        assert!(low_blue.verify);
+
+        assert!(is_profile_setting(VCP_VOLUME));
+        assert!(is_profile_setting(VCP_LOW_BLUE));
     }
 
     #[test]
